@@ -1,0 +1,31 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: tasks-api
+  description: API REST de tareas; backend del esqueleto andante de la IDP.
+  annotations:
+    github.com/project-slug: unir-idp-tfm/svc-tasks-api
+    backstage.io/source-location: url:https://github.com/unir-idp-tfm/svc-tasks-api
+    backstage.io/techdocs-ref: dir:.
+    backstage.io/kubernetes-id: tasks-api
+    backstage.io/kubernetes-namespace: apps
+    argocd/app-name: tasks-api
+    grafana/dashboard-selector: "tags @> 'service:tasks-api'"
+  tags:
+    - nodejs
+    - typescript
+    - api
+  links:
+    - url: http://tasks-api.apps.idp.local/api/health
+      title: Salud del servicio
+      icon: web
+    - url: https://github.com/unir-idp-tfm/svc-tasks-api/actions
+      title: Integración continua
+      icon: github
+    - url: https://github.com/unir-idp-tfm/idp-gitops/tree/main/apps/tasks-api
+      title: Manifiestos (GitOps)
+      icon: github
+spec:
+  type: service
+  lifecycle: experimental
+  owner: group:default/guests

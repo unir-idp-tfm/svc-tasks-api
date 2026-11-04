@@ -1,0 +1,191 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SERVICE_NAME: tasks-api
+  IMAGE: ghcr.io/unir-idp-tfm/svc-tasks-api
+  GITOPS_OWNER: unir-idp-tfm
+  GITOPS_REPO: idp-gitops
+  GITOPS_PATH: apps/tasks-api
+
+jobs:
+  build:
+    name: Lint, types, tests and build
+    runs-on: ubuntu-latest
+    outputs:
+      started_at: ${{ steps.start.outputs.at }}
+    steps:
+      # Evaluation timestamp (M2): CI picked up the commit.
+      - id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  image:
+    name: Image to GHCR
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      pushed_at: ${{ steps.pushed.outputs.at }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Immutable tag derived from the commit. Never `latest`: it breaks the
+      # traceability between a running pod and the commit that produced it.
+      - id: vars
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      # GITHUB_TOKEN is ephemeral (valid only for this run): no stored registry keys.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: APP_VERSION=${{ steps.vars.outputs.tag }}
+          tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - id: pushed
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  # Pull model: CI never talks to the cluster. It only records the new tag in
+  # idp-gitops; Argo CD, inside the cluster, detects the commit and syncs it.
+  deploy:
+    name: Update GitOps
+    needs: [build, image]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitops-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      # Until the platform GitHub App exists the GitOps update is skipped, so the
+      # rest of the pipeline (tests, image) can already run green.
+      GITOPS_APP_CONFIGURED: ${{ vars.GITOPS_APP_ID != '' }}
+    steps:
+      - name: Check GitOps credentials
+        if: env.GITOPS_APP_CONFIGURED != 'true'
+        run: echo "::warning::Variable GITOPS_APP_ID is not set. The image was published but idp-gitops was not updated."
+
+      # Short-lived (1 h) installation token of the platform GitHub App, scoped to
+      # idp-gitops only. GITHUB_TOKEN cannot write to another repository.
+      - id: app-token
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ env.GITOPS_OWNER }}
+          repositories: ${{ env.GITOPS_REPO }}
+
+      - uses: actions/checkout@v4
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        with:
+          repository: ${{ env.GITOPS_OWNER }}/${{ env.GITOPS_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+
+      - name: Set the new image tag
+        id: bump
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        working-directory: gitops
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+          BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+        run: |
+          file="$GITOPS_PATH/kustomization.yaml"
+          if [ ! -f "$file" ]; then
+            echo "::warning::$file does not exist in $GITOPS_REPO yet (is the registration PR pending?). Skipping deploy."
+            echo "result=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          yq -i '(.images[] | select(.name == strenv(IMAGE))).newTag = strenv(TAG)' "$file"
+          if git diff --quiet; then
+            echo "Tag $TAG is already deployed."
+            echo "result=unchanged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "$BOT"
+          git config user.email "$BOT@users.noreply.github.com"
+          git commit -am "chore($SERVICE_NAME): deploy $TAG" \
+            -m "Source: $GITHUB_REPOSITORY@$GITHUB_SHA" \
+            -m "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for i in 1 2 3; do
+            if git pull --rebase && git push; then
+              {
+                echo "result=deployed"
+                echo "sha=$(git rev-parse HEAD)"
+                echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep $((i * 5))
+          done
+          exit 1
+
+      # Evaluation record (M2, M4): the CI half of the delivery timeline. The
+      # rest (Argo CD sync, first healthy response) is collected in the cluster.
+      - name: Record delivery timestamps
+        env:
+          COMMIT_AT: ${{ github.event.head_commit.timestamp }}
+          CI_STARTED_AT: ${{ needs.build.outputs.started_at }}
+          IMAGE_PUSHED_AT: ${{ needs.image.outputs.pushed_at }}
+          TAG: ${{ needs.image.outputs.tag }}
+          RESULT: ${{ steps.bump.outputs.result || 'skipped-no-credentials' }}
+          GITOPS_SHA: ${{ steps.bump.outputs.sha }}
+          GITOPS_PUSHED_AT: ${{ steps.bump.outputs.at }}
+        run: |
+          jq -n \
+            --arg service "$SERVICE_NAME" --arg tag "$TAG" --arg result "$RESULT" \
+            --arg source_sha "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" \
+            --arg commit_at "$COMMIT_AT" --arg ci_started_at "$CI_STARTED_AT" \
+            --arg image_pushed_at "$IMAGE_PUSHED_AT" \
+            --arg gitops_sha "$GITOPS_SHA" --arg gitops_pushed_at "$GITOPS_PUSHED_AT" \
+            '$ARGS.named' > delivery-timestamps.json
+          {
+            echo "### Delivery timeline"
+            echo '```json'
+            cat delivery-timestamps.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delivery-timestamps-${{ needs.image.outputs.tag }}
+          path: delivery-timestamps.json
+          retention-days: 90
