@@ -29,8 +29,19 @@ docker run --rm -p 8080:8080 -e CHAOS_ENABLED=true svc-tasks-api
 
 ## Marcas de tiempo de la evaluación
 
-Cada despliegue deja en el resumen de la ejecución y en el artefacto
-`delivery-timestamps-<tag>` un JSON con `commit_at`, `ci_started_at`, `image_pushed_at` y
-`gitops_pushed_at`, más el SHA del *commit* de código y el del *commit* en `idp-gitops`. Es la
-parte del CI de la línea temporal de las métricas M2 y M4; la sincronización de Argo CD y la
-primera respuesta correcta se obtienen en el clúster.
+Cada ejecución deja en su resumen y en el artefacto `delivery-timestamps-<tag>` un JSON con la
+parte del CI de la línea temporal de las métricas M2 y M4. Todas las horas están en UTC
+(ISO 8601, con `Z`).
+
+| Campo | Significado |
+|---|---|
+| `trigger` | `push` o `workflow_dispatch` (ejecución manual) |
+| `commit_at` | Fecha del *commit* (*committer date*). Solo como referencia |
+| `pushed_at` | Llegada del cambio a GitHub. **Inicio de M2.** Vacío en ejecuciones manuales |
+| `ci_started_at` | El CI empieza a trabajar |
+| `image_pushed_at` | Imagen publicada en GHCR |
+| `gitops_pushed_at` | *Commit* de despliegue subido a `idp-gitops` (con `gitops_sha`) |
+
+`result` indica qué pasó en GitOps: `deployed`, `unchanged`, `skipped` (aún no hay
+`apps/tasks-api/`) o `skipped-no-credentials` (falta la GitHub App). La sincronización de Argo CD
+y la primera respuesta correcta de `/api/health` se obtienen en el clúster.

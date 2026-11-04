@@ -23,12 +23,28 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       started_at: ${{ steps.start.outputs.at }}
+      commit_at: ${{ steps.source.outputs.commit_at }}
+      pushed_at: ${{ steps.source.outputs.pushed_at }}
     steps:
       # Evaluation timestamp (M2): CI picked up the commit.
       - id: start
         run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
+
+      # All timestamps are UTC (ISO 8601, `Z`). M2 starts at `pushed_at`, the
+      # moment the change reached GitHub; `commit_at` (committer date) is kept
+      # for reference only, because a commit can be created long before it is pushed.
+      - id: source
+        env:
+          PUSHED_EPOCH: ${{ github.event.repository.pushed_at }}
+        run: |
+          iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+          echo "commit_at=$(iso "$(git log -1 --format=%ct)")" >> "$GITHUB_OUTPUT"
+          # repository.pushed_at is an epoch only on push events; manual runs have no push.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$PUSHED_EPOCH" =~ ^[0-9]+$ ]]; then
+            echo "pushed_at=$(iso "$PUSHED_EPOCH")" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -162,7 +178,8 @@ jobs:
       # rest (Argo CD sync, first healthy response) is collected in the cluster.
       - name: Record delivery timestamps
         env:
-          COMMIT_AT: ${{ github.event.head_commit.timestamp }}
+          COMMIT_AT: ${{ needs.build.outputs.commit_at }}
+          PUSHED_AT: ${{ needs.build.outputs.pushed_at }}
           CI_STARTED_AT: ${{ needs.build.outputs.started_at }}
           IMAGE_PUSHED_AT: ${{ needs.image.outputs.pushed_at }}
           TAG: ${{ needs.image.outputs.tag }}
@@ -172,8 +189,10 @@ jobs:
         run: |
           jq -n \
             --arg service "$SERVICE_NAME" --arg tag "$TAG" --arg result "$RESULT" \
+            --arg trigger "$GITHUB_EVENT_NAME" \
             --arg source_sha "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" \
-            --arg commit_at "$COMMIT_AT" --arg ci_started_at "$CI_STARTED_AT" \
+            --arg commit_at "$COMMIT_AT" --arg pushed_at "$PUSHED_AT" \
+            --arg ci_started_at "$CI_STARTED_AT" \
             --arg image_pushed_at "$IMAGE_PUSHED_AT" \
             --arg gitops_sha "$GITOPS_SHA" --arg gitops_pushed_at "$GITOPS_PUSHED_AT" \
             '$ARGS.named' > delivery-timestamps.json
