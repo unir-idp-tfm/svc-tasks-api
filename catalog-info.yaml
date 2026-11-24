@@ -8,7 +8,7 @@ metadata:
     backstage.io/source-location: url:https://github.com/unir-idp-tfm/svc-tasks-api
     backstage.io/techdocs-ref: dir:.
     backstage.io/kubernetes-id: tasks-api
-    backstage.io/kubernetes-namespace: apps
+    backstage.io/kubernetes-namespace: svc-tasks-api
     argocd/app-name: tasks-api
     grafana/dashboard-selector: "tags @> 'service:tasks-api'"
   tags:
@@ -16,7 +16,7 @@ metadata:
     - typescript
     - api
   links:
-    - url: http://tasks-api.apps.idp.local/api/health
+    - url: https://tasks-api.idp-tfm.duckdns.org/api/health
       title: Salud del servicio
       icon: web
     - url: https://github.com/unir-idp-tfm/svc-tasks-api/actions
